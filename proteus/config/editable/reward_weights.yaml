@@ -1,0 +1,10 @@
+# Editable reward weights for THE SEAM's composite reward (Milestone D6/F).
+# Tunable by the outer loop. Each component is normalized to [0,1]; weights need not sum to 1
+# (the scalar is a weighted sum, then bounded). See proteus/trace for component definitions.
+weights:
+  verification: 1.0      # gate pass (penalized per retry #)
+  outcome: 1.0           # terminal success vs escalation/abort
+  skill_efficacy: 0.5    # invocation success + rolling failure_rate of the skill used
+  efficiency: 0.25       # resolution tier + latency + tokens/cost (cheaper/faster = higher)
+  feedback: 2.0          # explicit user "feedback" message — high-weight override
+retry_penalty: 0.25      # subtracted from verification per gate retry

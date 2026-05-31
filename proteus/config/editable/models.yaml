@@ -1,0 +1,33 @@
+# Editable model routing — part of the harness_version'd config set.
+# The outer loop (Milestone F) may rewrite this within the PROTECTED-core allowlist.
+# Backends: "ollama" (local) or "openai" (OpenAI-compatible BYOK). base_url + api_key as needed.
+#
+# Project default: qwen drives, gemma verifies (real multi-model adversarial gate), all local.
+roles:
+  driver:
+    model: "ollama/qwen3.6:35b-mlx"
+    base_url: "http://localhost:11434"
+    native_tool_calling: false
+  router:
+    model: "ollama/qwen3.6:35b-mlx"
+    base_url: "http://localhost:11434"
+    native_tool_calling: false
+  supervisor:
+    model: "ollama/qwen3.6:35b-mlx"
+    base_url: "http://localhost:11434"
+    native_tool_calling: false
+  subagent:
+    model: "ollama/qwen3.6:35b-mlx"
+    base_url: "http://localhost:11434"
+    native_tool_calling: false
+  skill_author:
+    model: "ollama/qwen3.6:35b-mlx"
+    base_url: "http://localhost:11434"
+    native_tool_calling: false
+  verifier:
+    model: "ollama/gemma4:31b-mlx"
+    base_url: "http://localhost:11434"
+    native_tool_calling: false
+  embedding:
+    model: "ollama/nomic-embed-text"
+    base_url: "http://localhost:11434"
