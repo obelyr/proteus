@@ -1,0 +1,52 @@
+[project]
+name = "proteus"
+version = "0.0.1"
+description = "Proteus — a self-building, modular, BYOK agent harness (OpenHands V1 inner loop + meta-harness outer loop)."
+requires-python = ">=3.12"
+dependencies = [
+    # Inner-loop fork (vendored, pinned — see vendor/PINS.md). Composed, not edited.
+    "openhands-sdk",
+    "openhands-tools",
+    "openhands-workspace",
+    # Core deps used across Proteus modules
+    "pydantic>=2",
+    "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+# Pulled in when building the chat UI (Phase B6) — FastAPI + websockets (heavier).
+ui = ["openhands-agent-server"]
+# Vector retrieval for the skills library (Phase D2).
+skills = ["sqlite-vec>=0.1.0"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "mypy>=1.10",
+]
+
+# Vendored OpenHands V1 packages resolved from the pinned local checkout.
+[tool.uv.sources]
+openhands-sdk = { path = "vendor/agent-sdk/openhands-sdk", editable = true }
+openhands-tools = { path = "vendor/agent-sdk/openhands-tools", editable = true }
+openhands-workspace = { path = "vendor/agent-sdk/openhands-workspace", editable = true }
+openhands-agent-server = { path = "vendor/agent-sdk/openhands-agent-server", editable = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["proteus"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

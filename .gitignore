@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# uv
+# (uv.lock IS committed)
+
+# Vendored forks — reproducible via scripts/vendor.sh + vendor/PINS.md (not committed; large)
+/vendor/agent-sdk/
+/vendor/skills/
+/vendor/meta-harness/
+
+# Proteus runtime artifacts
+/traces/*.jsonl
+/skills/**/*.embeddings
+*.sqlite
+*.sqlite-vec
+
+# Secrets / BYOK keys
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
