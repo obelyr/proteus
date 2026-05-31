@@ -1,0 +1,1 @@
+"""Working / compound-scoped memory."""

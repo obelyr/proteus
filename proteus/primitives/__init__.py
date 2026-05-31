@@ -1,0 +1,1 @@
+"""Primitive registry + base interfaces."""

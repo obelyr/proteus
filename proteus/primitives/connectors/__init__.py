@@ -1,0 +1,1 @@
+"""MCP connector primitives."""
