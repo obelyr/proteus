@@ -53,9 +53,14 @@ class TraceCollector:
     # -- Proteus-level decisions (the seam gap) -------------------------------------------------------
     def add_decision(self, kind: DecisionKind, detail: dict[str, Any] | None = None) -> None:
         with self._lock:
+            detail = detail or {}
             self.record.decisions.append(
-                Decision(kind=kind, detail=detail or {}, step=self._next_step())
+                Decision(kind=kind, detail=detail, step=self._next_step())
             )
+            # Mirror the resolution tier onto Timing so the outer loop can read it as a first-class
+            # efficiency field (not only by scanning decisions). The decision remains the ordered record.
+            if kind is DecisionKind.RESOLUTION_TIER and "tier" in detail:
+                self.record.timing.resolution_tier = detail["tier"]
 
     def add_action(self, name: str, args: dict[str, Any] | None = None) -> None:
         with self._lock:
@@ -117,10 +122,14 @@ class TraceCollector:
         d.mkdir(parents=True, exist_ok=True)
         path = d / "traces.jsonl"
         with self._lock:
-            ended_at = time.time()
-            self.record.timing.ended_at = ended_at
-            if self.record.timing.started_at is not None:
-                self.record.timing.latency_s = ended_at - self.record.timing.started_at
+            # Stamp end-timing ONCE (first write wins) so re-writing the same collector yields an
+            # identical record — the idempotent-replay seam invariant (a later re-finish must not
+            # perturb wall-clock fields the optimizer reads).
+            if self.record.timing.ended_at is None:
+                ended_at = time.time()
+                self.record.timing.ended_at = ended_at
+                if self.record.timing.started_at is not None:
+                    self.record.timing.latency_s = ended_at - self.record.timing.started_at
             line = self.record.model_dump_json()
         with path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
