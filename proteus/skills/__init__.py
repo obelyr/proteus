@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from proteus.skills.builder import (
+    SkillBuilder,
+    SkillBuildResult,
+    SkillBuildSpec,
+)
 from proteus.skills.embedder import AdapterEmbedder, Embedder
 from proteus.skills.executor import SkillExecutor, SkillResult, SkillUsageSpec
 from proteus.skills.loader import (
@@ -33,6 +38,9 @@ __all__ = [
     "LoadedSkill",
     "ProteusMeta",
     "ScoredSkill",
+    "SkillBuildResult",
+    "SkillBuildSpec",
+    "SkillBuilder",
     "SkillExecutor",
     "SkillFormatError",
     "SkillFrontmatter",
