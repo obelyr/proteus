@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from proteus.skills.embedder import AdapterEmbedder, Embedder
+from proteus.skills.executor import SkillExecutor, SkillResult, SkillUsageSpec
 from proteus.skills.loader import (
     DisclosureLevel,
     LoadedSkill,
@@ -32,10 +33,13 @@ __all__ = [
     "LoadedSkill",
     "ProteusMeta",
     "ScoredSkill",
+    "SkillExecutor",
     "SkillFormatError",
     "SkillFrontmatter",
+    "SkillResult",
     "SkillRow",
     "SkillStore",
+    "SkillUsageSpec",
     "SkillVersion",
     "SkillsLibrary",
     "SqliteVecStore",

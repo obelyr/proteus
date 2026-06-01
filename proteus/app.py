@@ -37,6 +37,7 @@ from proteus.signals import (
     SignalType,
     SupervisorResponse,
 )
+from proteus.skills import SkillExecutor, SkillsLibrary, SkillUsageSpec
 from proteus.supervisor import Supervisor
 from proteus.trace import DEFAULT_TRACE_DIR, Outcome
 
@@ -83,6 +84,9 @@ class ProteusApp:
         supervisor: Supervisor | None = None,
         intent_gate: IntentGate | None = None,
         conversation_responder: ConversationResponder | None = None,
+        skills: SkillsLibrary | None = None,
+        skill_executor: SkillExecutor | None = None,
+        skill_search_k: int = 3,
         trace_dir: Path | str = DEFAULT_TRACE_DIR,
     ) -> None:
         self.adapter = adapter or LLMAdapter(role_configs())
@@ -90,6 +94,10 @@ class ProteusApp:
         self.supervisor = supervisor or Supervisor(self.adapter)
         self.intent_gate = intent_gate or IntentGate()
         self.conversation_responder = conversation_responder or ConversationResponder(self.adapter)
+        # Skills library is optional — when absent, the harness simply never proposes skill_usage (D3).
+        self.skills = skills
+        self.skill_executor = skill_executor or (SkillExecutor(self.adapter) if skills else None)
+        self.skill_search_k = skill_search_k
         self.handler = ServiceHandler(trace_dir=trace_dir)
         self._register_solution_handlers()
 
@@ -106,6 +114,45 @@ class ProteusApp:
 
         self.handler.register_handler(SignalType.DIRECT_RESPONSE, on_direct_response)
         self.handler.register_handler(SignalType.CLARIFICATION_REQUEST, on_clarification)
+
+    # -- skill usage (D3) -----------------------------------------------------------------------------
+    def _search_skills(self, text: str) -> list[str]:
+        """Names of skills whose descriptions match ``text`` (empty if no library is configured)."""
+        if self.skills is None:
+            return []
+        try:
+            return [s.name for s in self.skills.search(text, k=self.skill_search_k)]
+        except Exception:  # noqa: BLE001 - retrieval must never crash a turn; just offer no matches
+            return []
+
+    def _run_skill_usage(self, resp: SupervisorResponse, text: str, ctx: TaskContext) -> str:
+        """Load the chosen skill, execute it against the message, record usage, return the response text.
+
+        Skill output is delivered through the normal ``DirectResponse`` handler so it is traced and added
+        to session history like any other answer; the turn's ``solution_type``/tier already mark it as a
+        skill usage. Falls back to a direct apology if the library/skill is unexpectedly unavailable.
+        """
+        spec = SkillUsageSpec(skill_name=resp.spec.get("skill_name", ""))
+        if self.skills is None or self.skill_executor is None or not spec.skill_name:
+            return self.handler.dispatch(
+                DirectResponse(text="I couldn't run that skill."), ctx
+            )
+
+        loaded = self.skills.get(spec.skill_name)
+        if loaded is None:
+            return self.handler.dispatch(
+                DirectResponse(text=f"Skill {spec.skill_name!r} is no longer available."), ctx
+            )
+
+        result = self.skill_executor.execute(loaded, text, spec)
+        # Recording usage must not sink an otherwise-successful turn — the skill can vanish from disk
+        # between execution and bookkeeping (record_usage re-loads it and would KeyError).
+        try:
+            self.skills.record_usage(spec.skill_name, success=result.ok)
+        except KeyError:
+            pass
+        ctx.record_supervisor({"skill_name": spec.skill_name, "skill_ok": result.ok})
+        return self.handler.dispatch(DirectResponse(text=result.text), ctx)
 
     # -- the turn orchestrator ------------------------------------------------------------------------
     def handle(
@@ -145,11 +192,13 @@ class ProteusApp:
             # 2) supervise
             sm.to(TaskState.SUPERVISING)
             emit("supervising")
+            skill_matches = self._search_skills(text)
             payload = assemble_payload(
                 text,
                 router_resp,
                 ctx.session,
                 harness_version=ctx.collector.record.harness_version,
+                skill_matches=skill_matches,
             )
             supervisor_start = time.perf_counter()
             supervisor_resp: SupervisorResponse = self.supervisor.decide(payload)
@@ -165,9 +214,12 @@ class ProteusApp:
             # 3) respond — dispatch the solution as a signal through the bus
             sm.to(TaskState.RESPONDING)
             emit("responding")
-            out_signal = _solution_signal(supervisor_resp)
-            result = self.handler.dispatch(out_signal, ctx)
-            response_text = result if isinstance(result, str) else str(result)
+            if supervisor_resp.solution_type == "skill_usage":
+                response_text = self._run_skill_usage(supervisor_resp, text, ctx)
+            else:
+                out_signal = _solution_signal(supervisor_resp)
+                result = self.handler.dispatch(out_signal, ctx)
+                response_text = result if isinstance(result, str) else str(result)
 
             self.handler.finish_task(ctx, Outcome.SUCCESS, response_digest=response_text)
             sm.to(TaskState.DONE)
