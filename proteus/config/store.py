@@ -108,12 +108,25 @@ def reward_weights() -> dict[str, Any]:
 
 @lru_cache(maxsize=1)
 def load() -> "Config":
-    """Convenience accessor bundling the whole editable config (cached)."""
+    """Convenience accessor bundling the whole editable config (cached snapshot)."""
     return Config(
         version=harness_version(),
         roles=role_configs(),
         reward_weights=reward_weights(),
     )
+
+
+def reload() -> "Config":
+    """Invalidate the cached :func:`load` snapshot and return a fresh one.
+
+    The self-improvement loop (Milestone F) edits files in the editable set on disk; call this after an
+    apply-step so the cached ``Config`` snapshot reflects the new content (and the new ``harness_version``).
+    Note: ``get_prompt``/``harness_version``/``role_configs``/``reward_weights`` already read fresh from
+    disk every call — only the bundled ``load()`` snapshot is cached — so this primarily refreshes callers
+    that hold onto a ``Config`` via ``load()``.
+    """
+    load.cache_clear()
+    return load()
 
 
 class Config:

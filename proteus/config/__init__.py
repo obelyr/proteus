@@ -12,6 +12,7 @@ from proteus.config.store import (
     get_prompt,
     harness_version,
     load,
+    reload,
     reward_weights,
     role_configs,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "get_prompt",
     "get_model",
     "load",
+    "reload",
     "reward_weights",
     "role_configs",
 ]
