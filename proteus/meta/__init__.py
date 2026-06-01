@@ -11,6 +11,7 @@ from proteus.meta.apply import (
     ConfigApplyStep,
     EditProposal,
 )
+from proteus.meta.loop import DemoResult, SelfImprovementLoop, hash_dir
 from proteus.meta.trace_adapter import candidate_score, export_traces
 
 __all__ = [
@@ -18,7 +19,10 @@ __all__ = [
     "ApplyResult",
     "ApplyStepError",
     "ConfigApplyStep",
+    "DemoResult",
     "EditProposal",
+    "SelfImprovementLoop",
     "candidate_score",
     "export_traces",
+    "hash_dir",
 ]
