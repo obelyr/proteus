@@ -14,7 +14,7 @@ class _StubAdapter:
         self._obj = obj
         self._raise = raise_json
 
-    def complete_json(self, prompt, schema, *, role="driver", system=None):
+    def complete_json(self, prompt, schema, *, role="driver", system=None, completion_options=None):
         from proteus.llm import LLMJSONError
 
         if self._raise:

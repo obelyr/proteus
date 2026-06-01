@@ -86,6 +86,8 @@ def role_configs() -> dict[str, RoleConfig]:
             api_key=cfg.get("api_key"),
             native_tool_calling=cfg.get("native_tool_calling", False),
             temperature=cfg.get("temperature"),
+            timeout=cfg.get("timeout"),
+            max_output_tokens=cfg.get("max_output_tokens"),
             extra=cfg.get("extra", {}) or {},
         )
     return out

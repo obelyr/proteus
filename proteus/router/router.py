@@ -28,6 +28,10 @@ class _RouterLLMOut(BaseModel):
 
 
 _VALID_TYPES = {"question", "build", "config", "conversation", "feedback"}
+_ROUTER_COMPLETION_OPTIONS = {
+    "reasoning_effort": "none",
+    "max_completion_tokens": 96,
+}
 
 # Registry probes: name -> exists?. Default to "nothing exists yet" (the slice has no registries).
 ExistsFn = Callable[[str], bool]
@@ -58,6 +62,7 @@ class Router:
                 _RouterLLMOut,
                 role="router",
                 system=prompt,
+                completion_options=_ROUTER_COMPLETION_OPTIONS,
             )
             request_type = out.request_type if out.request_type in _VALID_TYPES else "question"
             skill_name = out.skill_name

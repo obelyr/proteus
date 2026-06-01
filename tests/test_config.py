@@ -32,6 +32,19 @@ def test_harness_version_changes_then_reverts(tmp_path, monkeypatch):
 def test_role_configs_match_project_defaults():
     roles = cfg.role_configs()
     assert roles["driver"].model == "ollama/qwen3.6:35b-mlx"
+    assert roles["conversation"].model == "ollama/qwen3.6:35b-mlx"
+    assert roles["conversation"].temperature == 0.7
+    assert roles["conversation"].timeout == 60
+    assert roles["conversation"].max_output_tokens == 768
+    assert roles["intent"].temperature == 0
+    assert roles["intent"].timeout == 5
+    assert roles["intent"].max_output_tokens == 64
+    assert roles["router"].temperature == 0
+    assert roles["router"].timeout == 30
+    assert roles["router"].max_output_tokens == 96
+    assert roles["supervisor"].temperature == 0
+    assert roles["supervisor"].timeout == 60
+    assert roles["supervisor"].max_output_tokens == 768
     assert roles["verifier"].model == "ollama/gemma4:31b-mlx"
     assert roles["verifier"].model != roles["driver"].model
 

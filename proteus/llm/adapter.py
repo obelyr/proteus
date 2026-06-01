@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.request
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
@@ -29,6 +31,8 @@ T = TypeVar("T", bound=BaseModel)
 # model so the adversarial gate is genuinely multi-model.
 ROLES = (
     "driver",
+    "conversation",
+    "intent",
     "router",
     "supervisor",
     "subagent",
@@ -49,6 +53,8 @@ class RoleConfig:
     api_key: str | None = None
     native_tool_calling: bool = False  # local models often need prompt-based emulation
     temperature: float | None = None
+    timeout: int | None = None
+    max_output_tokens: int | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -63,8 +69,34 @@ def default_role_configs() -> dict[str, RoleConfig]:
     driver = RoleConfig(model="ollama/qwen3.6:35b-mlx", base_url=OLLAMA_DEFAULT_BASE_URL)
     cfgs: dict[str, RoleConfig] = {
         "driver": driver,
-        "router": driver,
-        "supervisor": driver,
+        "conversation": RoleConfig(
+            model="ollama/qwen3.6:35b-mlx",
+            base_url=OLLAMA_DEFAULT_BASE_URL,
+            temperature=0.7,
+            timeout=60,
+            max_output_tokens=768,
+        ),
+        "intent": RoleConfig(
+            model="ollama/qwen3.6:35b-mlx",
+            base_url=OLLAMA_DEFAULT_BASE_URL,
+            temperature=0,
+            timeout=5,
+            max_output_tokens=64,
+        ),
+        "router": RoleConfig(
+            model="ollama/qwen3.6:35b-mlx",
+            base_url=OLLAMA_DEFAULT_BASE_URL,
+            temperature=0,
+            timeout=30,
+            max_output_tokens=96,
+        ),
+        "supervisor": RoleConfig(
+            model="ollama/qwen3.6:35b-mlx",
+            base_url=OLLAMA_DEFAULT_BASE_URL,
+            temperature=0,
+            timeout=60,
+            max_output_tokens=768,
+        ),
         "subagent": driver,
         "skill_author": driver,
         "verifier": RoleConfig(model="ollama/gemma4:31b-mlx", base_url=OLLAMA_DEFAULT_BASE_URL),
@@ -76,7 +108,8 @@ def default_role_configs() -> dict[str, RoleConfig]:
 class LLMAdapter:
     """Resolves roles to OpenHands `LLM` instances and exposes a small, typed surface.
 
-    Public API: ``complete`` (text), ``complete_json`` (schema-validated Pydantic), ``embed`` (vectors).
+    Public API: ``complete`` (text), ``stream`` (text chunks), ``complete_json`` (schema-validated
+    Pydantic), ``embed`` (vectors).
     """
 
     def __init__(self, role_configs: dict[str, RoleConfig] | None = None) -> None:
@@ -105,6 +138,10 @@ class LLMAdapter:
                 kwargs["api_key"] = SecretStr(cfg.api_key)
             if cfg.temperature is not None:
                 kwargs["temperature"] = cfg.temperature
+            if cfg.timeout is not None:
+                kwargs["timeout"] = cfg.timeout
+            if cfg.max_output_tokens is not None:
+                kwargs["max_output_tokens"] = cfg.max_output_tokens
             kwargs.update(cfg.extra)
             llm = LLM(**kwargs)
             self._registry.add(llm)
@@ -113,22 +150,36 @@ class LLMAdapter:
 
     # -- completions ------------------------------------------------------------------------------
     @staticmethod
-    def _to_messages(prompt: str | list[dict[str, str]], system: str | None) -> list[Message]:
-        msgs: list[Message] = []
+    def _chat_dicts(
+        prompt: str | list[dict[str, str]],
+        system: str | None,
+    ) -> list[dict[str, str]]:
+        msgs: list[dict[str, str]] = []
         if system:
-            msgs.append(Message(role="system", content=[TextContent(text=system)]))
+            msgs.append({"role": "system", "content": system})
         if isinstance(prompt, str):
-            msgs.append(Message(role="user", content=[TextContent(text=prompt)]))
+            msgs.append({"role": "user", "content": prompt})
         else:
-            for m in prompt:
-                msgs.append(
-                    Message(role=m["role"], content=[TextContent(text=m["content"])])
-                )
+            msgs.extend({"role": m["role"], "content": m["content"]} for m in prompt)
         return msgs
+
+    @classmethod
+    def _to_messages(cls, prompt: str | list[dict[str, str]], system: str | None) -> list[Message]:
+        return [
+            Message(role=m["role"], content=[TextContent(text=m["content"])])
+            for m in cls._chat_dicts(prompt, system)
+        ]
 
     @staticmethod
     def _text_of(resp: Any) -> str:
-        parts = [c.text for c in resp.message.content if isinstance(c, TextContent)]
+        parts = []
+        for content in resp.message.content:
+            if isinstance(content, TextContent):
+                parts.append(content.text)
+            elif hasattr(content, "text"):
+                parts.append(str(content.text))
+            elif isinstance(content, str):
+                parts.append(content)
         return "\n".join(parts).strip()
 
     def complete(
@@ -137,11 +188,101 @@ class LLMAdapter:
         *,
         role: str = "driver",
         system: str | None = None,
+        completion_options: dict[str, Any] | None = None,
     ) -> str:
         """Return the model's text completion for a role."""
         llm = self.llm_for(role)
-        resp = llm.completion(messages=self._to_messages(prompt, system))
+        resp = llm.completion(
+            messages=self._to_messages(prompt, system),
+            **(completion_options or {}),
+        )
         return self._text_of(resp)
+
+    def stream(
+        self,
+        prompt: str | list[dict[str, str]],
+        *,
+        role: str = "driver",
+        system: str | None = None,
+        completion_options: dict[str, Any] | None = None,
+    ) -> Iterator[str]:
+        """Yield text chunks for a role.
+
+        Ollama gets a direct streaming path to avoid OpenHands/LiteLLM overhead for chat. Other
+        providers fall back to a normal completion emitted as one chunk until their streaming surface is
+        wired.
+        """
+        cfg = self.config_for(role)
+        if cfg.backend == "ollama":
+            yielded = False
+            try:
+                for chunk in self._stream_ollama(
+                    prompt,
+                    role=role,
+                    system=system,
+                    completion_options=completion_options,
+                ):
+                    yielded = True
+                    yield chunk
+                return
+            except Exception:
+                if yielded:
+                    raise
+                retry_options = _without_thinking_options(completion_options)
+                if retry_options != (completion_options or {}):
+                    retry_yielded = False
+                    try:
+                        for chunk in self._stream_ollama(
+                            prompt,
+                            role=role,
+                            system=system,
+                            completion_options=retry_options,
+                        ):
+                            retry_yielded = True
+                            yield chunk
+                        return
+                    except Exception:
+                        if retry_yielded:
+                            raise
+        text = self.complete(
+            prompt,
+            role=role,
+            system=system,
+            completion_options=completion_options,
+        )
+        if text:
+            yield text
+
+    def _stream_ollama(
+        self,
+        prompt: str | list[dict[str, str]],
+        *,
+        role: str,
+        system: str | None,
+        completion_options: dict[str, Any] | None,
+    ) -> Iterator[str]:
+        cfg = self.config_for(role)
+        payload = _ollama_chat_payload(cfg, prompt, system, completion_options)
+        data = json.dumps(payload).encode("utf-8")
+        base_url = (cfg.base_url or OLLAMA_DEFAULT_BASE_URL).rstrip("/")
+        req = urllib.request.Request(
+            f"{base_url}/api/chat",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=cfg.timeout or 120) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8").strip()
+                if not line:
+                    continue
+                event = json.loads(line)
+                if error := event.get("error"):
+                    raise RuntimeError(f"Ollama stream failed: {error}")
+                if chunk := event.get("message", {}).get("content"):
+                    yield chunk
+                if event.get("done"):
+                    break
 
     def complete_json(
         self,
@@ -150,6 +291,7 @@ class LLMAdapter:
         *,
         role: str = "driver",
         system: str | None = None,
+        completion_options: dict[str, Any] | None = None,
     ) -> T:
         """Return a schema-validated Pydantic object.
 
@@ -163,7 +305,8 @@ class LLMAdapter:
             f"{json.dumps(schema.model_json_schema())}"
         )
         sys = f"{system}\n\n{instruction}" if system else instruction
-        raw = self.complete(prompt, role=role, system=sys)
+        options = _json_completion_options(schema, completion_options)
+        raw = self.complete(prompt, role=role, system=sys, completion_options=options)
         blob = _extract_json(raw)
         if blob is None:
             raise LLMJSONError(f"no JSON object found in model output: {raw[:500]!r}")
@@ -189,6 +332,76 @@ class LLMAdapter:
 
 class LLMJSONError(ValueError):
     """Raised when a model fails to produce schema-valid JSON."""
+
+
+def _json_completion_options(
+    schema: type[BaseModel],
+    completion_options: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Return call options for schema-shaped JSON without mutating caller input."""
+    options = dict(completion_options or {})
+    options.setdefault(
+        "response_format",
+        {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema.__name__,
+                "schema": schema.model_json_schema(),
+            },
+        },
+    )
+    return options
+
+
+def _ollama_chat_payload(
+    cfg: RoleConfig,
+    prompt: str | list[dict[str, str]],
+    system: str | None,
+    completion_options: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Build an Ollama `/api/chat` request body from a role config and call options."""
+    options = dict(cfg.extra.get("ollama_options", {}) if cfg.extra else {})
+    if cfg.temperature is not None:
+        options.setdefault("temperature", cfg.temperature)
+    if cfg.max_output_tokens is not None:
+        options.setdefault("num_predict", cfg.max_output_tokens)
+
+    call_options = dict(completion_options or {})
+    temperature = call_options.pop("temperature", None)
+    if temperature is not None:
+        options["temperature"] = temperature
+    max_tokens = call_options.pop("max_completion_tokens", None)
+    max_tokens = call_options.pop("max_tokens", max_tokens)
+    if max_tokens is not None:
+        options["num_predict"] = max_tokens
+
+    payload: dict[str, Any] = {
+        "model": _ollama_model_name(cfg.model),
+        "messages": LLMAdapter._chat_dicts(prompt, system),
+        "stream": True,
+        "keep_alive": call_options.pop("keep_alive", "30m"),
+    }
+    if call_options.pop("reasoning_effort", None) == "none":
+        payload["think"] = False
+    if "think" in call_options:
+        payload["think"] = call_options.pop("think")
+    fmt = call_options.pop("format", None)
+    if fmt is not None:
+        payload["format"] = fmt
+    if options:
+        payload["options"] = options
+    return payload
+
+
+def _ollama_model_name(model: str) -> str:
+    return model.removeprefix("ollama/")
+
+
+def _without_thinking_options(options: dict[str, Any] | None) -> dict[str, Any]:
+    retry_options = dict(options or {})
+    retry_options.pop("reasoning_effort", None)
+    retry_options.pop("think", None)
+    return retry_options
 
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)

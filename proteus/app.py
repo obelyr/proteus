@@ -2,25 +2,32 @@
 
 This is the wiring layer (not PROTECTED core): it composes the PROTECTED service handler with the router,
 supervisor, context manager, LLM adapter, and trace seam into one ``handle()`` call. The flow is the
-Proteus spine:
+agent-lane Proteus spine:
 
     user message → router → supervisor → solution dispatch (via the bus) → response, traced throughout.
 
 Solutions are dispatched as typed signals through the ServiceHandler bus (routing by signal type), so the
 trace records every Proteus-level decision (the seam gap) and the run is tagged with harness_version.
+The UI-facing ``handle_stream()`` method adds a fast deterministic conversation lane ahead of that spine
+for normal chat turns.
 """
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from proteus.config import role_configs
+from proteus.conversation import ConversationResponder
 from proteus.context import (
     TaskState,
     TaskStateMachine,
     assemble_payload,
     input_digest,
 )
+from proteus.intent import IntentDecision, IntentGate
 from proteus.llm import LLMAdapter
 from proteus.router import Router
 from proteus.service_handler import ServiceHandler, TaskContext
@@ -42,6 +49,29 @@ class TurnResult:
     solution_type: str
     task_id: str
     harness_version: str
+    lane: str = "agent"
+
+
+@dataclass
+class TurnStatus:
+    """A lightweight progress event for one handled turn."""
+
+    stage: str
+    task_id: str
+    elapsed_s: float
+
+
+@dataclass
+class TurnToken:
+    """One streamed assistant text chunk for a handled turn."""
+
+    text: str
+    task_id: str
+    elapsed_s: float
+
+
+StatusCallback = Callable[[TurnStatus], None]
+TokenCallback = Callable[[TurnToken], None]
 
 
 class ProteusApp:
@@ -51,11 +81,15 @@ class ProteusApp:
         adapter: LLMAdapter | None = None,
         router: Router | None = None,
         supervisor: Supervisor | None = None,
+        intent_gate: IntentGate | None = None,
+        conversation_responder: ConversationResponder | None = None,
         trace_dir: Path | str = DEFAULT_TRACE_DIR,
     ) -> None:
-        self.adapter = adapter or LLMAdapter()
+        self.adapter = adapter or LLMAdapter(role_configs())
         self.router = router or Router(self.adapter)
         self.supervisor = supervisor or Supervisor(self.adapter)
+        self.intent_gate = intent_gate or IntentGate()
+        self.conversation_responder = conversation_responder or ConversationResponder(self.adapter)
         self.handler = ServiceHandler(trace_dir=trace_dir)
         self._register_solution_handlers()
 
@@ -74,32 +108,63 @@ class ProteusApp:
         self.handler.register_handler(SignalType.CLARIFICATION_REQUEST, on_clarification)
 
     # -- the turn orchestrator ------------------------------------------------------------------------
-    def handle(self, text: str, *, session_id: str = "default") -> TurnResult:
+    def handle(
+        self,
+        text: str,
+        *,
+        session_id: str = "default",
+        on_status: StatusCallback | None = None,
+    ) -> TurnResult:
         ctx = self.handler.start_task(session_id)
         ctx.session.add_turn("user", text)
         sm = TaskStateMachine()
+        turn_start = time.perf_counter()
+
+        def emit(stage: str) -> None:
+            if on_status is not None:
+                on_status(
+                    TurnStatus(
+                        stage=stage,
+                        task_id=ctx.task_id,
+                        elapsed_s=time.perf_counter() - turn_start,
+                    )
+                )
 
         try:
             # 1) route
             sm.to(TaskState.ROUTING)
+            emit("routing")
+            router_start = time.perf_counter()
             router_resp = self.router.route(text, session_id=session_id)
-            ctx.record_router(router_resp.model_dump(mode="json", exclude_none=True))
+            router_latency_s = time.perf_counter() - router_start
+            router_detail = router_resp.model_dump(mode="json", exclude_none=True)
+            router_detail["latency_s"] = router_latency_s
+            ctx.record_router(router_detail)
             ctx.collector.set_input(**input_digest(text, router_resp))
 
             # 2) supervise
             sm.to(TaskState.SUPERVISING)
+            emit("supervising")
             payload = assemble_payload(
                 text,
                 router_resp,
                 ctx.session,
                 harness_version=ctx.collector.record.harness_version,
             )
+            supervisor_start = time.perf_counter()
             supervisor_resp: SupervisorResponse = self.supervisor.decide(payload)
-            ctx.record_supervisor({"solution_type": supervisor_resp.solution_type})
+            supervisor_latency_s = time.perf_counter() - supervisor_start
+            ctx.record_supervisor(
+                {
+                    "solution_type": supervisor_resp.solution_type,
+                    "latency_s": supervisor_latency_s,
+                }
+            )
             ctx.record_resolution_tier(_tier_for(supervisor_resp.solution_type))
 
             # 3) respond — dispatch the solution as a signal through the bus
             sm.to(TaskState.RESPONDING)
+            emit("responding")
             out_signal = _solution_signal(supervisor_resp)
             result = self.handler.dispatch(out_signal, ctx)
             response_text = result if isinstance(result, str) else str(result)
@@ -111,6 +176,7 @@ class ProteusApp:
                 solution_type=supervisor_resp.solution_type,
                 task_id=ctx.task_id,
                 harness_version=ctx.collector.record.harness_version,
+                lane="agent",
             )
         except Exception as e:  # noqa: BLE001 - top-level guard: never crash the bus on a turn
             ctx.collector.add_error("app.handle", repr(e))
@@ -120,6 +186,120 @@ class ProteusApp:
                 solution_type="error",
                 task_id=ctx.task_id,
                 harness_version=ctx.collector.record.harness_version,
+                lane="agent",
+            )
+
+    def handle_stream(
+        self,
+        text: str,
+        *,
+        session_id: str = "default",
+        on_status: StatusCallback | None = None,
+        on_token: TokenCallback | None = None,
+    ) -> TurnResult:
+        """UI-facing turn handler with a fast conversation lane and full agent escalation.
+
+        Normal chat/question turns avoid the expensive router/supervisor control plane. Action-oriented
+        turns still use ``handle()``, preserving the pure harness flow where it matters.
+        """
+        gate_start = time.perf_counter()
+        decision = self.intent_gate.classify(text)
+        gate_latency_s = time.perf_counter() - gate_start
+        if decision.mode == "agent":
+            return self.handle(text, session_id=session_id, on_status=on_status)
+        return self._handle_conversation(
+            text,
+            session_id=session_id,
+            decision=decision,
+            gate_latency_s=gate_latency_s,
+            on_status=on_status,
+            on_token=on_token,
+        )
+
+    def _handle_conversation(
+        self,
+        text: str,
+        *,
+        session_id: str,
+        decision: IntentDecision,
+        gate_latency_s: float,
+        on_status: StatusCallback | None,
+        on_token: TokenCallback | None,
+    ) -> TurnResult:
+        ctx = self.handler.start_task(session_id)
+        prior_history = list(ctx.session.history)
+        ctx.session.add_turn("user", text)
+        sm = TaskStateMachine()
+        turn_start = time.perf_counter()
+
+        def emit_status(stage: str) -> None:
+            if on_status is not None:
+                on_status(
+                    TurnStatus(
+                        stage=stage,
+                        task_id=ctx.task_id,
+                        elapsed_s=time.perf_counter() - turn_start,
+                    )
+                )
+
+        def emit_token(chunk: str) -> None:
+            if on_token is not None and chunk:
+                on_token(
+                    TurnToken(
+                        text=chunk,
+                        task_id=ctx.task_id,
+                        elapsed_s=time.perf_counter() - turn_start,
+                    )
+                )
+
+        try:
+            sm.to(TaskState.ROUTING)
+            emit_status("routing")
+            ctx.collector.set_input(
+                message=text[:300],
+                request_type=decision.request_type,
+                confidence=decision.confidence,
+                intent_mode=decision.mode,
+            )
+            ctx.record_router(
+                {
+                    "source": "intent_gate",
+                    "lane": "conversation",
+                    "request_type": decision.request_type,
+                    "confidence": decision.confidence,
+                    "reason": decision.reason,
+                    "latency_s": gate_latency_s,
+                }
+            )
+            ctx.record_resolution_tier("conversation")
+
+            sm.to(TaskState.RESPONDING)
+            emit_status("responding")
+            chunks: list[str] = []
+            for chunk in self.conversation_responder.stream(text, prior_history):
+                chunks.append(chunk)
+                emit_token(chunk)
+            response_text = "".join(chunks).strip() or "I'm here."
+            ctx.session.add_turn("assistant", response_text)
+
+            self.handler.finish_task(ctx, Outcome.SUCCESS, response_digest=response_text)
+            sm.to(TaskState.DONE)
+            return TurnResult(
+                text=response_text,
+                solution_type="conversation",
+                task_id=ctx.task_id,
+                harness_version=ctx.collector.record.harness_version,
+                lane="conversation",
+            )
+        except Exception as e:  # noqa: BLE001 - top-level guard: never crash the UI lane
+            ctx.collector.add_error("app.handle_stream", repr(e))
+            self.handler.finish_task(ctx, Outcome.FAILED, response_digest=repr(e))
+            return TurnResult(
+                text=f"(internal error: {e})",
+                solution_type="error",
+                task_id=ctx.task_id,
+                harness_version=ctx.collector.record.harness_version,
+                lane="conversation",
             )
 
 

@@ -114,3 +114,25 @@ The goal here is to make it so that the harness can begin
     - [ ]  Invalid supervisor signal → retry with schema correction
     - [ ]  Adversarial gate max retries → escalation path
     - [ ]  Kit execution failure → fallback chain (retry kit → rebuild kit → computer use → ask user)
+
+### Implementation Notes:
+
+- B6 chat UI now emits websocket `status` events for `routing`, `supervising`, and `responding`
+  before the final assistant message. The final payload remains backward-compatible and is tagged
+  with `"type": "final"`.
+- The UI-facing chat path now uses a two-lane runtime:
+  - Conversation lane: a deterministic non-LLM intent gate routes normal chat/questions directly to a
+    `conversation` model role with websocket `token` events before the `final` payload.
+  - Agent lane: action/config/build/tool requests still use the full router → supervisor → response
+    harness flow.
+- Router and supervisor model calls are treated as bounded control-plane calls: they request
+  schema-shaped JSON, disable Ollama thinking with `reasoning_effort: "none"`, and cap output tokens.
+- Trace timing fields are now populated at task start/write, and router/supervisor decisions include
+  per-stage `latency_s`. Conversation-lane traces record an `intent_gate` router decision and
+  `resolution_tier=conversation`; later D6/F reward logic should compare lanes instead of assuming every
+  successful chat turn contains a supervisor decision.
+- Runtime model routing now honors `proteus/config/editable/models.yaml` by default. This supports the
+  Milestone F outer loop's ability to attribute behavior to the versioned editable config set. The file
+  now includes `conversation` and reserved `intent` roles in addition to router/supervisor roles.
+- This was a human-directed performance patch touching protected orchestration/trace code. It should not
+  be treated as an outer-loop self-edit when evaluating future meta-harness behavior.

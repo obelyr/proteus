@@ -15,6 +15,10 @@ from proteus.signals import SupervisorResponse
 
 _WIRED = {"direct_response", "clarification_request"}
 _KNOWN = _WIRED | {"skill_usage", "skill_build", "computer_use", "compound"}
+_SUPERVISOR_COMPLETION_OPTIONS = {
+    "reasoning_effort": "none",
+    "max_completion_tokens": 768,
+}
 
 
 class _SupervisorLLMOut(BaseModel):
@@ -38,6 +42,7 @@ class Supervisor:
                 _SupervisorLLMOut,
                 role="supervisor",
                 system=prompt,
+                completion_options=_SUPERVISOR_COMPLETION_OPTIONS,
             )
             solution_type = out.solution_type
             response = out.response

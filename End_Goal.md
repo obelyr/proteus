@@ -109,6 +109,33 @@ Super-supervisor trigger: periodic, failure-triggered, or both?
 Adversarial loop exit condition: max retries, escalation path, human-in-the-loop fallback?
 Context compressor UX: manual (user selects what to compress) vs. automatic vs. hybrid?
 
+Implementation notes for later phases
+
+The UI-facing chat loop now has a fast conversation lane before the full harness lane. A deterministic
+non-LLM intent gate routes ordinary chat/questions/feedback to the `conversation` model role and streams
+websocket `token` payloads as text arrives. Action/config/build/tool requests still run through the full
+router -> supervisor -> response harness flow.
+
+Router and supervisor are still bounded control-plane calls with structured JSON response requests,
+Ollama thinking disabled, and small output caps. Those constraints apply to the agent lane only.
+
+The B6 websocket UI now sends progress `status` payloads before a backward-compatible `final` payload.
+Conversation-lane turns may also send assistant `token` payloads before `final`; agent-lane final-answer
+token streaming is still out of scope unless a later phase adds it.
+
+The runtime app now reads model routing from `proteus/config/editable/models.yaml` by default. This matters
+for Milestone F: outer-loop changes to prompt/model routing can be attributed through the existing
+`harness_version` mechanism. The editable model map now includes `conversation` and reserved `intent`
+roles, so optimizer experiments can tune the chat model separately from router/supervisor.
+
+Trace timing fields and per-router/per-supervisor `latency_s` decision details are populated. Later D6/F
+reward and efficiency logic should consume these fields instead of inventing a parallel timing channel.
+Conversation-lane traces intentionally contain an `intent_gate` router decision plus
+`resolution_tier=conversation`, but no supervisor decision.
+
+D1/D2 planning and skill-library JSON behavior was intentionally left broad: the performance caps are
+call-site scoped to router/supervisor so later primitives are not accidentally constrained.
+
 
 Research foundation
 

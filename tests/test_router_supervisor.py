@@ -19,10 +19,19 @@ class _StubAdapter:
     def __init__(self, obj=None, raise_json=False):
         self._obj = obj
         self._raise = raise_json
+        self.calls = []
 
-    def complete_json(self, prompt, schema, *, role="driver", system=None):
+    def complete_json(self, prompt, schema, *, role="driver", system=None, completion_options=None):
         from proteus.llm import LLMJSONError
 
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "role": role,
+                "system": system,
+                "completion_options": completion_options,
+            }
+        )
         if self._raise:
             raise LLMJSONError("boom")
         return schema.model_validate(self._obj)
@@ -37,6 +46,14 @@ def test_router_classifies_question():
     out = r.route("what is 2+2?")
     assert isinstance(out, RouterResponse)
     assert out.request_type == "question" and out.confidence == 0.95
+
+
+def test_router_uses_control_plane_completion_options():
+    ad = _StubAdapter({"request_type": "question", "confidence": 0.95})
+    Router(ad).route("what is 2+2?")
+    opts = ad.calls[0]["completion_options"]
+    assert opts["reasoning_effort"] == "none"
+    assert opts["max_completion_tokens"] == 96
 
 
 def test_router_invalid_type_coerced_to_question():
@@ -74,6 +91,14 @@ def test_supervisor_direct_response():
     assert isinstance(out, SupervisorResponse)
     assert out.solution_type == "direct_response"
     assert out.spec["response"] == "4"
+
+
+def test_supervisor_uses_control_plane_completion_options():
+    ad = _StubAdapter({"solution_type": "direct_response", "response": "4"})
+    Supervisor(ad).decide(_payload("what is 2+2?"))
+    opts = ad.calls[0]["completion_options"]
+    assert opts["reasoning_effort"] == "none"
+    assert opts["max_completion_tokens"] == 768
 
 
 def test_supervisor_clarification():

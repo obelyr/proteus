@@ -17,6 +17,7 @@ Invariants enforced here:
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ class TraceCollector:
         self._lock = threading.Lock()
         self._step = 0
         self.record = TraceRecord(task_id=task_id, harness_version=harness_version, **kw)
+        self.record.timing.started_at = time.time()
 
     def _next_step(self) -> int:
         self._step += 1
@@ -114,8 +116,13 @@ class TraceCollector:
         d = Path(trace_dir)
         d.mkdir(parents=True, exist_ok=True)
         path = d / "traces.jsonl"
-        line = self.record.model_dump_json()
-        with self._lock, path.open("a", encoding="utf-8") as f:
+        with self._lock:
+            ended_at = time.time()
+            self.record.timing.ended_at = ended_at
+            if self.record.timing.started_at is not None:
+                self.record.timing.latency_s = ended_at - self.record.timing.started_at
+            line = self.record.model_dump_json()
+        with path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
         return path
 
