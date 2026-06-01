@@ -88,11 +88,14 @@ class SubAgentPool:
         executor: SubAgentExecutor | None = None,
         scratch: ScratchStore | None = None,
         base_registry: PrimitiveRegistry | None = None,
+        timeout_s: float | None = None,
     ) -> None:
         self._handler = handler
         self._executor = executor or AdapterSubAgentExecutor()
         self._scratch = scratch or ScratchStore()
         self._base_registry = base_registry or default_registry()
+        # A wedged sub-agent (stalled model/tool) is bounded so a fan-out can't hang (E3).
+        self._timeout_s = timeout_s
 
     @property
     def scratch(self) -> ScratchStore:
@@ -105,6 +108,19 @@ class SubAgentPool:
             if self._base_registry.exists(name):
                 scoped.register(self._base_registry.get(name))
         return scoped
+
+    def _run_executor(self, spec: SubAgentSpec, registry: PrimitiveRegistry) -> str:
+        """Run the executor, bounded by ``timeout_s`` if set (a wedged sub-agent can't hang the fan-out)."""
+        if self._timeout_s is None:
+            return self._executor.run(spec, registry)
+        from proteus.robustness import run_with_timeout
+
+        timed = run_with_timeout(lambda: self._executor.run(spec, registry), self._timeout_s)
+        if timed.timed_out:
+            raise TimeoutError(timed.error or f"sub-agent {spec.subagent_id} timed out")
+        if not timed.ok:
+            raise RuntimeError(timed.error or "sub-agent execution failed")
+        return timed.value or ""
 
     def spawn(
         self,
@@ -122,7 +138,7 @@ class SubAgentPool:
         registry = self._scoped_registry(spec)
 
         try:
-            output = self._executor.run(spec, registry)
+            output = self._run_executor(spec, registry)
             ok = bool(output.strip())
             child.collector.add_action("subagent.run", {"subagent_id": spec.subagent_id})
             child.collector.add_observation(output[:500])
@@ -136,6 +152,12 @@ class SubAgentPool:
             self._handler.finish_task(
                 child, Outcome.SUCCESS if ok else Outcome.FAILED, response_digest=output[:200]
             )
+        except TimeoutError as e:
+            child.collector.add_error("subagent.timeout", repr(e))
+            result = SubAgentResult(
+                subagent_id=spec.subagent_id, ok=False, output="", error=repr(e), task_id=child.task_id
+            )
+            self._handler.finish_task(child, Outcome.FAILED, response_digest=repr(e))
         except Exception as e:  # noqa: BLE001 - a sub-agent failure is a recorded outcome, not a crash
             child.collector.add_error("subagent.run", repr(e))
             result = SubAgentResult(
